@@ -1,6 +1,8 @@
 """Train and evaluate click probability models using chronological holdouts."""
 
 import argparse
+import sklearn
+import platform
 import json
 from pathlib import Path
 
@@ -67,11 +69,11 @@ def calibration_plot(y, predictions, path, source):
     plt.close(fig)
 
 
-def run(frame, output, source):
-    data = dict(zip(("train", "validation", "test"), split_by_date(frame)))
+def run(frame, output, source, partitions=None, feature_builder=features, protocol="Chronological UTC-date holdouts"):
+    data = partitions if partitions is not None else dict(zip(("train", "validation", "test"), split_by_date(frame)))
     if any(set(part["click"]) != {0, 1} for part in data.values()):
         raise ValueError("Each split must contain both clicked and unclicked impressions.")
-    matrices = {name: features(part) for name, part in data.items()}
+    matrices = {name: feature_builder(part) for name, part in data.items()}
     y = {name: part["click"] for name, part in data.items()}
     constant = float(y["train"].mean())
     models = {
@@ -101,11 +103,24 @@ def run(frame, output, source):
     # Choose the winner before measuring test performance. Test comparisons are diagnostic only.
     test_predictions = {name: predict("test", name) for name in names}
     test = {name: scores(y["test"], probability) for name, probability in test_predictions.items()}
-    report = {"source": source, "selected_by_validation_log_loss": selected,
+    report = {"source": source, "split_protocol": protocol, "versions": {"python":platform.python_version(),"sklearn":sklearn.__version__,"numpy":np.__version__}, "selected_by_validation_log_loss": selected,
               "splits": {name: {"rows": len(part), "ctr": float(y[name].mean()),
-                                "start": str(part["timestamp"].min()),
-                                "end": str(part["timestamp"].max())} for name, part in data.items()},
+                                "start": str(part["timestamp"].min()) if "timestamp" in part else None,
+                                "end": str(part["timestamp"].max()) if "timestamp" in part else None} for name, part in data.items()},
               "validation": validation, "test": test}
+    if "ad_id" in data["test"]:
+        # Paired ad-cluster bootstrap; fitted models remain fixed.
+        actual=y["test"].to_numpy()
+        def row_loss(probability):
+            p=np.clip(probability,1e-12,1-1e-12)
+            return -(actual*np.log(p)+(1-actual)*np.log1p(-p))
+        delta=row_loss(test_predictions[selected])-row_loss(test_predictions["constant_baseline"])
+        grouped=pd.DataFrame({"ad":data["test"].ad_id.to_numpy(),"delta":delta}).groupby("ad").agg(total=("delta","sum"),count=("delta","size"))
+        rng=np.random.default_rng(42);samples=[]
+        for _ in range(500):
+            draw=rng.integers(0,len(grouped),len(grouped))
+            samples.append(float(grouped.total.iloc[draw].sum()/grouped['count'].iloc[draw].sum()))
+        report["paired_logloss_difference"]={"selected_minus_baseline":float(delta.mean()),"ad_cluster_bootstrap_95":np.quantile(samples,[.025,.975]).tolist(),"replicates":500,"seed":42,"scope":"Conditional on these fitted models and sampled ads; not time drift or model-training uncertainty"}
     output.mkdir(parents=True, exist_ok=True)
     (output / "metrics.json").write_text(json.dumps(report, indent=2) + "\n")
     pd.DataFrame([{"split": split, "model": name, **values}
@@ -113,6 +128,7 @@ def run(frame, output, source):
                   for name, values in report[split].items()]).to_csv(output / "model_comparison.csv", index=False)
     calibration_plot(y["test"], test_predictions, output / "calibration.png", source)
     print(json.dumps(report, indent=2))
+    return report
 
 
 def main():
